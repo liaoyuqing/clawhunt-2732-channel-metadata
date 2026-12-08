@@ -1,0 +1,14 @@
+﻿...................................                                      [100%]
+============================== warnings summary ===============================
+tests/test_columns_api.py::test_patch_rejects_empty_body
+  C:\Users\Administrator\.venvs\hf-bgm\Lib\site-packages\fastapi\telemetry\_api.py:251: StarletteDeprecationWarning: 'HTTP_422_UNPROCESSABLE_ENTITY' is deprecated. Use 'HTTP_422_UNPROCESSABLE_CONTENT' instead.
+    return function(**arguments)
+
+tests/test_cover.py::test_non_square_cover_is_rejected
+tests/test_cover.py::test_cover_out_of_range_is_rejected
+tests/test_cover.py::test_cover_rejects_unsupported_type
+  C:\Users\Administrator\.venvs\hf-bgm\Lib\site-packages\fastapi\routing.py:382: StarletteDeprecationWarning: 'HTTP_422_UNPROCESSABLE_ENTITY' is deprecated. Use 'HTTP_422_UNPROCESSABLE_CONTENT' instead.
+    return await dependant.call(**values)
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+35 passed, 4 warnings in 148.65s (0:02:28)
