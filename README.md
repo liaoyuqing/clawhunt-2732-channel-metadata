@@ -226,8 +226,9 @@ cd E:\AI接单\Clawhunt\delivery\work\2732\repo
 python -m pytest -q
 ```
 
-结果：`38 passed`。覆盖 PATCH 白名单与 4000 限制、联系方式写入/脱敏、跨租户隔离、分类校验、审计字段与 diff、
-重建任务投递、Feed 渲染、封面尺寸拦截、四种角色的鉴权矩阵。
+结果：`51 passed`（约 25s）。覆盖 PATCH 白名单与 4000 限制、联系方式写入/脱敏、跨租户隔离、
+分类校验、审计字段与 diff、重建三模式分派与失败回滚、Feed 渲染、封面尺寸/伪装 MIME/路径穿越拦截、
+IAM fail-closed 与四种角色的鉴权矩阵。
 
 ### pytest（PostgreSQL 16）
 
@@ -236,7 +237,7 @@ $env:TEST_DATABASE_URL = "postgresql+psycopg://podcast_app:***@db.example.intern
 python -m pytest -q
 ```
 
-结果：`38 passed`。同一套用例在 PG16 上验证 `UUID` / `JSONB` / `TIMESTAMPTZ` 与唯一索引行为。
+结果：`51 passed`（约 88s）。同一套用例在 PG16 上验证 `UUID` / `JSONB` / `TIMESTAMPTZ` 与唯一索引行为。
 
 ### 迁移
 

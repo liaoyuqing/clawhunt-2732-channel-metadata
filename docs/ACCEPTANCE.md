@@ -33,7 +33,7 @@
 
 ```text
 $ python -m pytest -q
-51 passed in 18.21s
+51 passed in 24.71s
 ```
 
 ## 2. 1000×1000 或非正方形封面：前端提示且不发请求
@@ -149,7 +149,7 @@ podcast_columns
 
 | 套件 | 命令 | 结果 |
 | --- | --- | --- |
-| pytest / SQLite | `python -m pytest -q` | 51 passed（18.21s） |
+| pytest / SQLite | `python -m pytest -q` | 51 passed（24.71s） |
 | pytest / PostgreSQL 16 | `$env:TEST_DATABASE_URL=...; python -m pytest -q` | 51 passed（88.19s） |
 | vitest | `cd web; npx vitest run` | 13 passed（3 个文件） |
 | 前端构建 | `cd web; npm run build` | `tsc --noEmit` 通过，vite 产物 422.17 kB / gzip 132.88 kB |
