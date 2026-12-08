@@ -15,14 +15,16 @@
 
 ## 1. 非 podcast_admin 的 PATCH 返回 403
 
-实现：`app/auth.py` 解析网关注入的 `X-Operator-Id` / `X-Operator-Roles` / `X-Org-Id` / `X-Site-Id`；
+实现：`app/auth.py` 先过 IAM 闸门（默认 `IAM_MODE=real` 一律 503，`stub` 需 `X-IAM-Stub-Token` 匹配
+`IAM_STUB_TOKEN`），通过后再解析网关注入的 `X-Operator-Id` / `X-Operator-Roles` / `X-Org-Id` / `X-Site-Id`；
 `PATCH /api/admin/podcast/columns/{code}` 依赖 `require_podcast_admin`，缺少 `podcast_admin` 角色时在
-读取请求体和落库之前返回 403；缺少身份头返回 401；跨租户按 404 处理。
+读取请求体和落库之前返回 403；通过闸门但缺少身份头返回 401；跨租户按 404 处理。
 
 用例：
 
 - `tests/test_columns_api.py::test_patch_requires_podcast_admin`：`podcast_editor` 与 `podcast_viewer` PATCH 均为 403，且数据库行与审计表无变化。
-- `tests/test_columns_api.py::test_patch_requires_identity`：无身份头 401。
+- `tests/test_columns_api.py::test_patch_requires_identity`：无身份头且未过 IAM 闸门，503 `iam_not_configured`。
+- `tests/test_auth.py::test_real_iam_mode_refuses_every_request`、`test_stub_mode_without_configured_token_trusts_nothing`、`test_stub_mode_requires_matching_header_token`：IAM fail-closed。
 - `tests/test_columns_api.py::test_patch_is_scoped_to_organisation`：他租户同 code 栏目 404。
 - `tests/test_auth.py`：`test_podcast_roles_can_read`、`test_incomplete_or_unknown_identity_is_rejected`、`test_admin_role_wins_over_editor_when_both_present`。
 - 前端 `web/src/__tests__/settingsPage.test.tsx::hides every edit affordance for an operator without podcast_admin`：无 `podcast_admin` 时不渲染「编辑元数据」，也不调用 `patchColumn`。
@@ -31,15 +33,16 @@
 
 ```text
 $ python -m pytest -q
-38 passed in 7.16s
+51 passed in 18.21s
 ```
 
 ## 2. 1000×1000 或非正方形封面：前端提示且不发请求
 
 实现：`web/src/utils/coverValidation.ts` 先读图片真实像素，再判断
 `width === height` 且 `1400 <= width <= 3000`。`CoverUploader` 只有校验通过才调用上传回调；
-校验失败仅设置错误文案，`upload` 调用次数为 0。服务端 `app/services/cover.py` 用同样规则兜底，
-PNG / JPEG 之外的类型与其他尺寸均 422。
+校验失败仅设置错误文案，`upload` 调用次数为 0。服务端 `app/services/cover.py` 用 Pillow 真实解码兜底：
+类型不在 `image/png|jpeg|webp` 返回 400，声明 MIME 与解码格式不符 400，非图片字节 400，
+超过上限 413，非正方形 / 越界 422。
 
 用例：
 
@@ -48,6 +51,10 @@ PNG / JPEG 之外的类型与其他尺寸均 422。
 - `web/src/__tests__/coverUploader.test.tsx::shows an error for a non-square cover and never calls the API`：2000×1500，断言 `upload` 未调用。
 - `web/src/__tests__/coverUploader.test.tsx::uploads exactly once when the cover is valid`：2000×2000 只调用一次。
 - `tests/test_cover.py::test_non_square_cover_is_rejected`、`test_cover_out_of_range_is_rejected`、`test_cover_rejects_unsupported_type`：服务端同等拒绝。
+- 上传安全：`test_cover_rejects_mime_spoofing`（PNG 伪装 JPEG → 400 `mime_mismatch`）、
+  `test_cover_rejects_non_image_bytes`（400 `undecodable`）、`test_cover_rejects_oversized_upload`（413 `too_large`）、
+  `test_cover_rejects_path_traversal_filename`（`../../evil.png` → 400 `invalid_filename`）、
+  `test_stored_name_is_generated_by_the_server`（落盘名为 32 位 hex + 解码扩展名）；失败用例均断言不落盘。
 
 实测：
 
@@ -73,13 +80,22 @@ Test Files  3 passed (3)
 
 ## 4. 写审计日志 + 触发 Feed 重建
 
-实现：PATCH 在同一事务内更新栏目、写 `podcast_column_audit_logs`（字段级 `changed_fields` from/to）、
-写 `feed_rebuild_jobs`（`status = 'pending'`）。响应返回 `audit_id` 与 `feed_rebuild_job_id`。
+实现：PATCH 依次更新栏目、写 `podcast_column_audit_logs`（字段级 `changed_fields` from/to，另含
+`_feed_rebuild` 元数据）、写 `feed_rebuild_jobs`，随后调用 `dispatch_feed_rebuild` 真正分派：
+`inline` 立即渲染 `feed.xml` 到 `PODCAST_FEED_STORAGE_DIR`，`queued` 调 `publish_feed_rebuild`
+（HTTP 端点或队列日志），`noop` 只记录。响应返回 `audit_id`、`feed_rebuild_job_id`、
+`feed_rebuild_mode`、`feed_rebuild_dispatched`、`feed_rebuild_target`。分派失败整体回滚，
+另起事务把任务记为 `failed`，接口 502 `feed_rebuild_failed`。
 审计按数据库列名记录：分类变更同时出现 `feed_category` 与 `feed_subcategory`。
 
 用例：
 
-- `tests/test_columns_api.py::test_patch_updates_metadata_and_writes_audit`：断言审计行 actor / action / changed_fields 与重建任务行。
+- `tests/test_columns_api.py::test_patch_updates_metadata_and_writes_audit`：断言审计行 actor / action / changed_fields 与重建任务行（`dispatched`）。
+- `tests/test_rebuild_dispatch.py::test_patch_dispatches_the_job_exactly_once`：spy 断言 PATCH 后恰好调用 1 次，参数含 job id 与 column code。
+- `test_queued_mode_publishes_the_payload`：queued 模式 `publish_feed_rebuild` 被调用且 payload 含 job id / code / 新标题。
+- `test_inline_mode_writes_feed_xml`：inline 模式生成 `feed.xml` 且内容含新标题。
+- `test_noop_mode_records_without_dispatching`：noop 返回 `dispatched=false`，任务 `skipped`。
+- `test_dispatch_failure_rolls_back_and_marks_job_failed`：分派抛错 → 502、栏目回滚、审计为空、任务 `failed` 且记录错误。
 - `tests/test_columns_api.py::test_audit_endpoint_lists_changes`：`GET .../{code}/audit` 返回倒序记录。
 - `tests/test_columns_api.py::test_audit_unknown_column_returns_404`。
 - 前端 `settingsPage.test.tsx::patches only whitelisted fields and surfaces the audit receipt`：保存后显示审计编号并刷新「最近修改记录」。
@@ -133,10 +149,10 @@ podcast_columns
 
 | 套件 | 命令 | 结果 |
 | --- | --- | --- |
-| pytest / SQLite | `python -m pytest -q` | 38 passed（7.16s） |
-| pytest / PostgreSQL 16 | `$env:TEST_DATABASE_URL=...; python -m pytest -q` | 38 passed（68.32s） |
+| pytest / SQLite | `python -m pytest -q` | 51 passed（18.21s） |
+| pytest / PostgreSQL 16 | `$env:TEST_DATABASE_URL=...; python -m pytest -q` | 51 passed（88.19s） |
 | vitest | `cd web; npx vitest run` | 13 passed（3 个文件） |
-| 前端构建 | `cd web; npm run build` | `tsc --noEmit` 通过，vite 产物 421.88 kB / gzip 132.73 kB |
+| 前端构建 | `cd web; npm run build` | `tsc --noEmit` 通过，vite 产物 422.17 kB / gzip 132.88 kB |
 
 日志：`docs/checks/pytest-sqlite.log`、`docs/checks/pytest-postgres16.log`、`docs/checks/pg-schema.txt`。
 
@@ -144,8 +160,8 @@ podcast_columns
 
 ## 已知缺口 / 风险
 
-1. 身份解析是 S2-IAM 接入桩，正式环境需替换 `app/auth.py::resolve_operator` 为网关签名校验；当前信任请求头，仅适用于网关已鉴权的内网部署。
-2. Feed 重建是任务投递桩，仓库内不含 CDN 刷新 worker；`feed_rebuild_jobs` 是后续 worker 的接入点。
+1. 身份解析是 S2-IAM 接入桩：默认 `IAM_MODE=real` 时 fail-closed（全部 503），只有显式 `stub` + `IAM_STUB_TOKEN` 才信任请求头；正式环境需替换 `app/auth.py::get_principal` 为网关签名校验。
+2. Feed 重建已按 `inline` / `queued` / `noop` 真正分派，但 `queued` 的默认适配器只写队列日志，仓库内不含消费该队列的 CDN 刷新 worker；设置 `PODCAST_FEED_DISPATCH_URL` 可接入既有队列。
 3. 封面写入本地目录（`PODCAST_MEDIA_ROOT`），生产建议换对象存储；校验逻辑可复用。
 4. `tests/conftest.py` 在测试库执行 `drop_all`，禁止把 `TEST_DATABASE_URL` 指向共享或生产库。
 5. 未实现栏目新建 / 删除、音频条目管理、多语言文案，均不在本工单范围。

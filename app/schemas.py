@@ -126,6 +126,9 @@ class ColumnListOut(BaseModel):
 class ColumnUpdateOut(ColumnOut):
     audit_id: uuid.UUID
     feed_rebuild_job_id: uuid.UUID
+    feed_rebuild_mode: str
+    feed_rebuild_dispatched: bool
+    feed_rebuild_target: str | None = None
 
 
 class CategoryTableOut(BaseModel):

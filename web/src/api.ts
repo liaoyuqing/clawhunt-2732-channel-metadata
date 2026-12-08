@@ -7,6 +7,8 @@ import type {
 } from './types'
 
 const API_BASE = ((import.meta.env.VITE_API_BASE as string | undefined) ?? '').replace(/\/+$/, '')
+// Only used when the deployment runs the fail-closed IAM stub (IAM_MODE=stub).
+const IAM_STUB_TOKEN = (import.meta.env.VITE_IAM_STUB_TOKEN as string | undefined) ?? ''
 
 export interface OperatorSession {
   operatorId: string
@@ -26,13 +28,17 @@ export class ApiError extends Error {
 }
 
 function sessionHeaders(session: OperatorSession): Record<string, string> {
-  return {
+  const headers: Record<string, string> = {
     'Content-Type': 'application/json',
     'X-Operator-Id': session.operatorId,
     'X-Org-Id': session.orgId,
     'X-Site-Id': session.siteId,
     'X-Operator-Roles': session.roles.join(','),
   }
+  if (IAM_STUB_TOKEN) {
+    headers['X-IAM-Stub-Token'] = IAM_STUB_TOKEN
+  }
+  return headers
 }
 
 async function readJson<T>(response: Response): Promise<T> {

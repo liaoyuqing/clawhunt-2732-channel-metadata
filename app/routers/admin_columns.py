@@ -18,7 +18,7 @@ from ..apple_categories import (
 from ..auth import Principal, get_principal, request_id_of, require_podcast_admin
 from ..config import Settings
 from ..deps import get_session, get_settings_from_app
-from ..models import PodcastColumn
+from ..models import FeedRebuildJob, PodcastColumn
 from ..schemas import (
     AuditLogListOut,
     AuditLogOut,
@@ -38,7 +38,12 @@ from ..services.columns import (
     serialize_column,
 )
 from ..services.cover import CoverValidationError, validate_cover
-from ..services.rebuild import enqueue_feed_rebuild
+from ..services.rebuild import (
+    FeedDispatchError,
+    dispatch_feed_rebuild,
+    enqueue_feed_rebuild,
+    feed_snapshot,
+)
 
 router = APIRouter(prefix="/api/admin/podcast", tags=["podcast-admin"])
 
@@ -46,6 +51,82 @@ SessionDep = Annotated[Session, Depends(get_session)]
 SettingsDep = Annotated[Settings, Depends(get_settings_from_app)]
 PrincipalDep = Annotated[Principal, Depends(get_principal)]
 AdminDep = Annotated[Principal, Depends(require_podcast_admin)]
+
+
+def _record_failed_job(
+    request: Request,
+    *,
+    settings: Settings,
+    org_id: uuid.UUID,
+    site_id: uuid.UUID,
+    column_code: str,
+    reason: str,
+    requested_by: str | None,
+    payload: dict[str, object],
+    error: str,
+) -> uuid.UUID:
+    """Persist a failed dispatch in its own transaction after the rollback."""
+
+    factory = request.app.state.session_factory
+    with factory() as session:
+        job = FeedRebuildJob(
+            org_id=org_id,
+            site_id=site_id,
+            column_code=column_code,
+            reason=reason,
+            status="failed",
+            requested_by=requested_by,
+            payload={**payload, "dispatch": {"dispatched": False, "error": error}},
+        )
+        session.add(job)
+        session.commit()
+        session.refresh(job)
+        return job.id
+
+
+def _dispatch_or_502(
+    request: Request,
+    *,
+    session: Session,
+    settings: Settings,
+    job: FeedRebuildJob,
+    column: PodcastColumn,
+    principal: Principal,
+    reason: str,
+    payload: dict[str, object],
+) -> tuple[object, dict[str, object]]:
+    """Dispatch the job; on failure roll back and persist a failed job row."""
+
+    org_id, site_id, column_code = job.org_id, job.site_id, job.column_code
+    try:
+        result = dispatch_feed_rebuild(job, column, settings)
+    except FeedDispatchError as exc:
+        session.rollback()
+        failed_id = _record_failed_job(
+            request,
+            settings=settings,
+            org_id=org_id,
+            site_id=site_id,
+            column_code=column_code,
+            reason=reason,
+            requested_by=principal.operator_id,
+            payload=payload,
+            error=str(exc),
+        )
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail={
+                "code": "feed_rebuild_failed",
+                "job_id": str(failed_id),
+                "message": str(exc),
+            },
+        ) from exc
+    return result, {
+        "job_id": str(job.id),
+        "mode": result.mode,  # type: ignore[attr-defined]
+        "dispatched": result.dispatched,  # type: ignore[attr-defined]
+        "target": result.target,  # type: ignore[attr-defined]
+    }
 
 
 @router.get("/columns", response_model=ColumnListOut)
@@ -110,6 +191,7 @@ def update_column(
     principal: AdminDep,
     session: SessionDep,
     settings: SettingsDep,
+    request: Request,
     request_id: Annotated[str | None, Depends(request_id_of)] = None,
 ) -> ColumnUpdateOut:
     column = get_column(session, principal, code)
@@ -140,6 +222,18 @@ def update_column(
         request_id=request_id,
         rebuild_job_id=job.id,
     )
+    snapshot = dict(job.payload or {})
+    result, dispatch_meta = _dispatch_or_502(
+        request,
+        session=session,
+        settings=settings,
+        job=job,
+        column=column,
+        principal=principal,
+        reason="column_settings_updated",
+        payload=snapshot,
+    )
+    audit.changed_fields = {**audit.changed_fields, "_feed_rebuild": dispatch_meta}
     session.commit()
     session.refresh(column)
     out = serialize_column(column, settings, last_audit_id=audit.id)
@@ -147,7 +241,18 @@ def update_column(
         **out.model_dump(),
         audit_id=audit.id,
         feed_rebuild_job_id=job.id,
+        feed_rebuild_mode=result.mode,  # type: ignore[attr-defined]
+        feed_rebuild_dispatched=result.dispatched,  # type: ignore[attr-defined]
+        feed_rebuild_target=result.target,  # type: ignore[attr-defined]
     )
+
+
+def _safe_filename(filename: str | None) -> None:
+    if filename and (".." in filename or "/" in filename or "\\" in filename):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={"code": "invalid_filename", "message": "cover filename is not allowed"},
+        )
 
 
 @router.post("/columns/{code}/cover", response_model=ColumnUpdateOut)
@@ -163,25 +268,31 @@ async def upload_cover(
     column = get_column(session, principal, code)
     if column is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="column not found")
-    data = await file.read()
+    _safe_filename(file.filename)
+    data = await file.read(settings.max_cover_bytes + 1)
     try:
-        width, height = validate_cover(data, file.content_type, settings.max_cover_bytes)
+        cover = validate_cover(data, file.content_type, settings.max_cover_bytes)
     except CoverValidationError as exc:
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            status_code=exc.http_status,
             detail={"code": exc.code, "message": exc.message},
         ) from exc
 
-    extension = ".png" if file.content_type == "image/png" else ".jpg"
     relative_key = (
         str(principal.org_id)
         + "/"
         + code
         + "/"
         + uuid.uuid4().hex
-        + extension
+        + cover.extension
     )
-    target = Path(settings.media_root) / relative_key
+    root = Path(settings.media_root).resolve()
+    target = (root / relative_key).resolve()
+    if ".." in Path(relative_key).parts or (target != root and root not in target.parents):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={"code": "invalid_storage_path", "message": "cover path escapes the media root"},
+        )
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_bytes(data)
 
@@ -206,6 +317,22 @@ async def upload_cover(
         request_id=request_id,
         rebuild_job_id=job.id,
     )
+    snapshot = dict(job.payload or {})
+    try:
+        result, dispatch_meta = _dispatch_or_502(
+            request,
+            session=session,
+            settings=settings,
+            job=job,
+            column=column,
+            principal=principal,
+            reason="cover_updated",
+            payload=snapshot,
+        )
+    except HTTPException:
+        target.unlink(missing_ok=True)
+        raise
+    audit.changed_fields = {**audit.changed_fields, "_feed_rebuild": dispatch_meta}
     session.commit()
     session.refresh(column)
     out = serialize_column(column, settings, last_audit_id=audit.id)
@@ -213,4 +340,7 @@ async def upload_cover(
         **out.model_dump(),
         audit_id=audit.id,
         feed_rebuild_job_id=job.id,
+        feed_rebuild_mode=result.mode,  # type: ignore[attr-defined]
+        feed_rebuild_dispatched=result.dispatched,  # type: ignore[attr-defined]
+        feed_rebuild_target=result.target,  # type: ignore[attr-defined]
     )

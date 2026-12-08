@@ -24,7 +24,12 @@ class Settings:
     media_root: str
     media_url_prefix: str = "/media"
     feed_rebuild_mode: str = "queued"
+    feed_storage_dir: str = "./var/feeds"
+    feed_dispatch_log_dir: str = "app/logs"
+    feed_dispatch_url: str = ""
     max_cover_bytes: int = 10 * 1024 * 1024
+    iam_mode: str = "real"
+    iam_stub_token: str = ""
 
     @property
     def owner_contact_configured(self) -> bool:
@@ -51,7 +56,12 @@ def get_settings() -> Settings:
         media_root=os.environ.get("PODCAST_MEDIA_ROOT", "./var/media"),
         media_url_prefix=os.environ.get("PODCAST_MEDIA_URL_PREFIX", "/media"),
         feed_rebuild_mode=os.environ.get("FEED_REBUILD_MODE", "queued"),
+        feed_storage_dir=os.environ.get("PODCAST_FEED_STORAGE_DIR", "./var/feeds"),
+        feed_dispatch_log_dir=os.environ.get("PODCAST_FEED_DISPATCH_LOG_DIR", "app/logs"),
+        feed_dispatch_url=os.environ.get("PODCAST_FEED_DISPATCH_URL", "").strip(),
         max_cover_bytes=int(os.environ.get("PODCAST_COVER_MAX_BYTES", str(10 * 1024 * 1024))),
+        iam_mode=os.environ.get("IAM_MODE", "real").strip().lower(),
+        iam_stub_token=os.environ.get("IAM_STUB_TOKEN", ""),
     )
 
 

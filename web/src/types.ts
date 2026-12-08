@@ -72,6 +72,9 @@ export interface ColumnPatchPayload {
 export interface ColumnUpdate extends PodcastColumn {
   audit_id: string
   feed_rebuild_job_id: string
+  feed_rebuild_mode?: string
+  feed_rebuild_dispatched?: boolean
+  feed_rebuild_target?: string | null
 }
 
 export interface AuditEntry {

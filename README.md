@@ -74,7 +74,12 @@ python -m uvicorn app.main:app --host 0.0.0.0 --port 8080
 | `PODCAST_FEED_OWNER_EMAIL` | 否 | 同上，渲染时作为 `itunes:owner/itunes:email` 的回退值 |
 | `PODCAST_MEDIA_ROOT` | 否 | 封面上传落盘目录，默认 `./var/media` |
 | `PODCAST_MEDIA_URL_PREFIX` | 否 | 封面对外 URL 前缀，默认 `/media` |
-| `FEED_REBUILD_MODE` | 否 | 重建任务模式，默认 `queued` |
+| `FEED_REBUILD_MODE` | 否 | 重建分派模式：`inline` / `queued` / `noop`，默认 `queued` |
+| `PODCAST_FEED_STORAGE_DIR` | 否 | `inline` 模式写 `feed.xml` 的目录，默认 `./var/feeds` |
+| `PODCAST_FEED_DISPATCH_LOG_DIR` | 否 | `queued` 模式队列文件目录，默认 `app/logs` |
+| `PODCAST_FEED_DISPATCH_URL` | 否 | 设置后 `queued` 改为 HTTP POST 该地址；未设置则写队列日志 |
+| `IAM_MODE` | 否 | `real`（默认，fail-closed）或 `stub`（仅本地/联调） |
+| `IAM_STUB_TOKEN` | 否 | `IAM_MODE=stub` 时必须配置，请求需带同名 `X-IAM-Stub-Token` |
 | `PODCAST_COVER_MAX_BYTES` | 否 | 封面单文件上限，默认 10 MiB |
 
 `feed_owner_contact` 在 `podcast_columns` 上有对应列，PATCH 可写（≤255 字符，传 `null` 或空串表示清空）。
@@ -83,17 +88,23 @@ python -m uvicorn app.main:app --host 0.0.0.0 --port 8080
 
 ## 身份与权限
 
-本模块不实现登录，按 S2-IAM 的约定从网关注入的请求头解析身份：
+本模块不实现登录。默认 `IAM_MODE=real`，此时不信任任何请求头，所有管理接口返回
+`503 iam_not_configured`（fail-closed），必须由 S2-IAM 网关接入后才可用。
+
+本地联调可显式设 `IAM_MODE=stub`，此时还必须配置 `IAM_STUB_TOKEN`，并且请求携带
+`X-IAM-Stub-Token` 且与配置值一致，否则同样返回 503；未配置 `IAM_STUB_TOKEN` 时不信任任何头。
+通过后按以下请求头解析身份：
 
 | 请求头 | 含义 |
 | --- | --- |
 | `X-Operator-Id` | 操作人 ID，缺失返回 401 |
 | `X-Operator-Roles` | 逗号分隔角色，需含 `podcast_admin` / `podcast_editor` / `podcast_viewer` |
 | `X-Org-Id` / `X-Site-Id` | 租户与站点范围；跨租户访问按不存在处理 |
+| `X-IAM-Stub-Token` | 仅 `IAM_MODE=stub` 使用，需等于 `IAM_STUB_TOKEN` |
 
 `PATCH` 与封面上传要求 `podcast_admin`：缺少该角色返回 403，且不会产生任何写入或重建任务。
 `podcast_editor` / `podcast_viewer` 可以读取栏目与订阅链接。接入正式 IAM 时替换 `app/auth.py`
-中的 `resolve_operator`，路由与测试无需改动。
+中的 `get_principal`，路由与测试无需改动。
 
 ## 接口
 
@@ -131,15 +142,42 @@ PATCH /api/admin/podcast/columns/founder-voice
 - `default_distribution_channels` 只能取 `apple_podcasts` / `spotify` / `xiaoyuzhou` / `rss_self_hosted`。
 - `feed_owner_contact` 最多 255 字符；写入后响应仍只回 `feed_owner_contact_configured`，不包含明文。
 
-成功响应为更新后的栏目，并附带 `audit_id` 与 `feed_rebuild_job_id`。一次保存同一事务内完成：
-1. 更新栏目行；2. 写入 `podcast_column_audit_logs`（`changed_fields` 记录字段级 from/to）；
-3. 写入 `feed_rebuild_jobs` 待重建任务。任何一步失败整体回滚。
+成功响应为更新后的栏目，并附带 `audit_id`、`feed_rebuild_job_id`、`feed_rebuild_mode`、
+`feed_rebuild_dispatched` 与 `feed_rebuild_target`。一次保存按以下顺序完成：
+1. 更新栏目行；2. 写入 `podcast_column_audit_logs`（`changed_fields` 记录字段级 from/to，
+   `_feed_rebuild` 记录任务号、模式与分派结果）；3. 写入 `feed_rebuild_jobs` 并调用
+   `dispatch_feed_rebuild` 实际触发重建；4. 提交事务。
+
+分派失败时整体回滚，另起事务把该任务记为 `failed`，接口返回 `502 feed_rebuild_failed`。
+
+### Feed 重建分派
+
+`dispatch_feed_rebuild` 按 `FEED_REBUILD_MODE` 选择后端：
+
+| 模式 | 行为 |
+| --- | --- |
+| `inline` | 立即渲染 `feed.xml` 到 `PODCAST_FEED_STORAGE_DIR/<org>/<code>/feed.xml`，追加分派日志 |
+| `queued` | 调 `publish_feed_rebuild`：设置 `PODCAST_FEED_DISPATCH_URL` 时 POST 该地址（非 2xx 视为失败），否则写 `PODCAST_FEED_DISPATCH_LOG_DIR/feed-rebuild-queue.log` 供 worker 消费 |
+| `noop` | 只记录任务（`skipped`），返回 `feed_rebuild_dispatched=false` |
+
+任务行最终状态为 `dispatched` / `skipped` / `failed`；测试用 spy 断言 PATCH 后恰好分派一次，
+并覆盖三种模式与失败回滚。
 
 ### 封面上传
 
 `POST /api/admin/podcast/columns/{code}/cover`，`multipart/form-data` 字段 `file`。
-服务端二次校验：PNG / JPEG、正方形、边长 1400–3000 像素、体积不超过上限。通过后写入
-`PODCAST_MEDIA_ROOT`，栏目 `feed_image_key` 记录相对路径，接口返回新的 `feed_image_url`。
+上传安全策略（服务端）：
+
+- `Content-Type` 白名单仅 `image/png`、`image/jpeg`、`image/webp`；
+- 用 Pillow 真实解码并 `verify()`，声明类型与解码格式不一致返回 400 `mime_mismatch`；
+- 非图片字节 400 `undecodable`，超过 `PODCAST_COVER_MAX_BYTES` 返回 413 `too_large`；
+- 正方形且边长 1400–3000，否则 422 `not_square` / `out_of_range`；
+- 文件名完全由服务端生成（UUID + 解码出的扩展名），客户端文件名不参与路径；
+- 拒绝含 `..`、`/`、`\` 的上传文件名（400 `invalid_filename`），落盘路径再次校验必须位于
+  `PODCAST_MEDIA_ROOT` 内（400 `invalid_storage_path`）。
+
+通过后写入 `PODCAST_MEDIA_ROOT`，栏目 `feed_image_key` 记录相对路径，接口返回新的 `feed_image_url`。
+测试覆盖伪装 MIME、非图片字节、超尺寸、路径穿越文件名与服务器生成文件名，且断言失败时不落盘。
 
 ## 订阅源渲染
 
@@ -148,7 +186,8 @@ PATCH /api/admin/podcast/columns/founder-voice
 - `<channel><title>` 取 `feed_title`，为空回退栏目名；`<itunes:author>` 取 `feed_author`。
 - `<description>` 取 `feed_description`（截断到 4000），`<itunes:explicit>` 输出 `true` / `false`。
 - `<itunes:category text="主类">` 存在子类时嵌套 `<itunes:category text="子类" />`；子类为空只渲染主类，不回退默认子类。
-- `<itunes:owner><itunes:name>` 与 `<itunes:email>` 由环境变量注入；未配置时输出占位值且页面显示「未配置」。
+- `<itunes:owner><itunes:name>` 取栏目 `feed_owner_name`（为空回退环境变量）；`<itunes:email>` 取栏目
+  `feed_owner_contact`（含 `@` 时）或 `PODCAST_FEED_OWNER_EMAIL`；未配置时页面显示「未配置」。
 - `<itunes:image href>` 取封面公网地址；`<copyright>` 取 `feed_copyright`。
 
 修改 `feed_title` 后该地址的 `<channel><title>` 立即变化，集成测试 `tests/test_feed.py` 覆盖这条链路。

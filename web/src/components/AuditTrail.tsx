@@ -18,6 +18,27 @@ function renderValue(value: unknown): string {
   return String(value)
 }
 
+interface RebuildMeta {
+  job_id?: string
+  mode?: string
+  dispatched?: boolean
+}
+
+function renderRebuild(entry: AuditEntry) {
+  const meta = (entry.changed_fields as Record<string, unknown>)['_feed_rebuild'] as
+    | RebuildMeta
+    | undefined
+  if (!meta) {
+    return null
+  }
+  const label = meta.dispatched ? '已分派' : '仅记录'
+  return (
+    <p className="audit-rebuild">
+      Feed 重建：{label}（{meta.mode ?? 'unknown'}，任务 {meta.job_id ?? '未知'}）
+    </p>
+  )
+}
+
 export function AuditTrail({ entries, loading }: AuditTrailProps) {
   return (
     <section className="audit-trail" aria-live="polite">
@@ -33,6 +54,7 @@ export function AuditTrail({ entries, loading }: AuditTrailProps) {
             </div>
             <p className="audit-changes">
               {Object.entries(entry.changed_fields)
+                .filter(([field]) => !field.startsWith('_'))
                 .map(
                   ([field, change]) =>
                     field +
@@ -43,6 +65,7 @@ export function AuditTrail({ entries, loading }: AuditTrailProps) {
                 )
                 .join('；')}
             </p>
+            {renderRebuild(entry)}
           </li>
         ))}
       </ul>

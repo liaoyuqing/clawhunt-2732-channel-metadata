@@ -72,6 +72,8 @@ def test_patch_updates_metadata_and_writes_audit(client, session) -> None:
     assert body["default_distribution_channels"] == ["apple_podcasts", "rss_self_hosted"]
     assert body["audit_id"]
     assert body["feed_rebuild_job_id"]
+    assert body["feed_rebuild_mode"] == "queued"
+    assert body["feed_rebuild_dispatched"] is True
 
     stored = session.scalars(
         select(PodcastColumn).where(PodcastColumn.code == "founder-voice")
@@ -89,7 +91,8 @@ def test_patch_updates_metadata_and_writes_audit(client, session) -> None:
     assert audit.feed_rebuild_job_id == uuid.UUID(body["feed_rebuild_job_id"])
 
     job = session.scalars(select(FeedRebuildJob)).one()
-    assert job.status == "queued"
+    assert job.status == "dispatched"
+    assert job.payload["dispatch"]["dispatched"] is True
     assert job.reason == "column_settings_updated"
     assert job.payload["feed_title"] == "创始人会客厅 第二季"
     assert job.payload["feed_category"] == "Business"
@@ -114,7 +117,8 @@ def test_patch_requires_identity(client) -> None:
     response = client.patch(
         "/api/admin/podcast/columns/founder-voice", json={"feed_title": "匿名修改"}
     )
-    assert response.status_code == 401
+    assert response.status_code == 503
+    assert response.json()["detail"]["code"] == "iam_not_configured"
 
 
 def test_patch_unknown_code_returns_404(client) -> None:

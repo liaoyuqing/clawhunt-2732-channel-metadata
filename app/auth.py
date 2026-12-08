@@ -1,19 +1,24 @@
-"""S2-IAM integration stub.
+"""S2-IAM boundary.  Fail-closed until the real work order lands.
 
-The real work order S2-IAM issues access tokens and resolves organisation /
-site scope.  Until it lands, this module accepts the same claims through
-trusted gateway headers.  Replacing it means implementing principal_from_token
-and dropping the header dependency; the rest of the service only sees
-Principal.
+The default mode is ``real``: identity headers are never trusted and every
+request gets ``503 iam_not_configured`` until the gateway integration is
+installed.  A local/staging deployment may opt into ``IAM_MODE=stub``, and
+only then are the gateway style headers accepted - and only when the request
+also carries ``X-IAM-Stub-Token`` equal to ``IAM_STUB_TOKEN``.  With no stub
+token configured the stub mode trusts nothing at all.
 """
 
 from __future__ import annotations
 
+import hmac
 import uuid
 from dataclasses import dataclass
 from typing import Annotated
 
-from fastapi import Depends, Header, HTTPException, status
+from fastapi import Depends, Header, HTTPException, Request, status
+
+from .config import Settings
+from .deps import get_settings_from_app
 
 ROLE_ADMIN = "podcast_admin"
 ROLE_EDITOR = "podcast_editor"
@@ -32,6 +37,13 @@ class Principal:
         return role in self.roles
 
 
+def _not_configured(message: str) -> HTTPException:
+    return HTTPException(
+        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+        detail={"code": "iam_not_configured", "message": message},
+    )
+
+
 def _parse_uuid(value: str, header_name: str) -> uuid.UUID:
     try:
         return uuid.UUID(value)
@@ -42,12 +54,30 @@ def _parse_uuid(value: str, header_name: str) -> uuid.UUID:
         ) from exc
 
 
+def _assert_stub_authorised(settings: Settings, stub_token: str | None) -> None:
+    """Only an explicitly stubbed deployment with a matching token may pass."""
+
+    if (settings.iam_mode or "real").strip().lower() != "stub":
+        raise _not_configured(
+            "IAM_MODE=real: connect the S2-IAM gateway before enabling this service"
+        )
+    expected = settings.iam_stub_token or ""
+    if not expected:
+        raise _not_configured("IAM_STUB_TOKEN is not configured; stub mode trusts no header")
+    if not stub_token or not hmac.compare_digest(str(stub_token), expected):
+        raise _not_configured("missing or invalid X-IAM-Stub-Token")
+
+
 def get_principal(
+    request: Request,
+    settings: Annotated[Settings, Depends(get_settings_from_app)],
+    x_iam_stub_token: Annotated[str | None, Header(alias="X-IAM-Stub-Token")] = None,
     x_operator_id: Annotated[str | None, Header(alias="X-Operator-Id")] = None,
     x_operator_roles: Annotated[str | None, Header(alias="X-Operator-Roles")] = None,
     x_org_id: Annotated[str | None, Header(alias="X-Org-Id")] = None,
     x_site_id: Annotated[str | None, Header(alias="X-Site-Id")] = None,
 ) -> Principal:
+    _assert_stub_authorised(settings, x_iam_stub_token)
     if not x_operator_id:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
