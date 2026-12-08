@@ -217,7 +217,7 @@ export function ColumnEditDialog({
               >
                 {column.feed_owner_contact_configured ? '已配置' : '未配置'}
               </Tag>
-              <small>由部署环境变量注入，页面只显示配置状态。</small>
+              <small>可按栏目覆盖；未设置时沿用部署默认值，页面只显示配置状态。</small>
             </div>
           </div>
           <label className="field">

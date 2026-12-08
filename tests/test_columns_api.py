@@ -143,11 +143,72 @@ def test_patch_is_scoped_to_organisation(client, session) -> None:
     assert stored.feed_title == "创始人会客厅"
 
 
-def test_patch_rejects_owner_contact(client) -> None:
+def test_patch_writes_owner_contact_without_echoing_it(client, session) -> None:
     response = client.patch(
         "/api/admin/podcast/columns/founder-voice",
         headers=ADMIN_HEADERS,
-        json={"feed_owner_contact": "attacker@example.com"},
+        json={"feed_owner_contact": "new-owner@example.com"},
+    )
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert "feed_owner_contact" not in body
+    assert body["feed_owner_contact_configured"] is True
+    assert "new-owner@example.com" not in response.text
+
+    stored = session.scalars(
+        select(PodcastColumn).where(PodcastColumn.code == "founder-voice")
+    ).one()
+    assert stored.feed_owner_contact == "new-owner@example.com"
+
+    # A later PATCH that omits the field must keep the stored value.
+    kept = client.patch(
+        "/api/admin/podcast/columns/founder-voice",
+        headers=ADMIN_HEADERS,
+        json={"feed_title": "创始人会客厅 第三季"},
+    )
+    assert kept.status_code == 200, kept.text
+    session.expire_all()
+    stored = session.scalars(
+        select(PodcastColumn).where(PodcastColumn.code == "founder-voice")
+    ).one()
+    assert stored.feed_owner_contact == "new-owner@example.com"
+
+
+def test_patch_clears_owner_contact(client, session) -> None:
+    cleared = client.patch(
+        "/api/admin/podcast/columns/founder-voice",
+        headers=ADMIN_HEADERS,
+        json={"feed_owner_contact": None},
+    )
+    assert cleared.status_code == 200, cleared.text
+    assert cleared.json()["feed_owner_contact_configured"] is False
+    stored = session.scalars(
+        select(PodcastColumn).where(PodcastColumn.code == "founder-voice")
+    ).one()
+    assert stored.feed_owner_contact is None
+
+
+def test_owner_contact_audit_is_masked(client) -> None:
+    client.patch(
+        "/api/admin/podcast/columns/founder-voice",
+        headers=ADMIN_HEADERS,
+        json={"feed_owner_contact": "masked@example.com"},
+    )
+    audit = client.get(
+        "/api/admin/podcast/columns/founder-voice/audit", headers=ADMIN_HEADERS
+    )
+    assert audit.status_code == 200
+    assert "masked@example.com" not in audit.text
+    change = audit.json()["items"][0]["changed_fields"]["feed_owner_contact"]
+    assert change["to"] == "已设置"
+    assert change["from"] in {"已设置", "已清空"}
+
+
+def test_patch_rejects_overlong_owner_contact(client) -> None:
+    response = client.patch(
+        "/api/admin/podcast/columns/founder-voice",
+        headers=ADMIN_HEADERS,
+        json={"feed_owner_contact": "a" * 256},
     )
     assert response.status_code == 422
 

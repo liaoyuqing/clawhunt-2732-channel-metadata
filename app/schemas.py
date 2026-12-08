@@ -36,8 +36,10 @@ class FeedCategoryOut(BaseModel):
 class ColumnPatch(BaseModel):
     """Partial update.
 
-    The feed owner contact is deliberately not writable: it is injected from
-    the environment and only its configured state is exposed.
+    The feed owner contact is writable per column (<=255 characters); the
+    environment value is only the default applied when a row is created or
+    backfilled by migration.  Responses never echo the plaintext, only the
+    configured flag, and the audit trail stores a masked marker.
     """
 
     model_config = ConfigDict(extra="forbid")
@@ -46,6 +48,7 @@ class ColumnPatch(BaseModel):
     feed_description: str | None = Field(default=None, max_length=4000)
     feed_author: str | None = Field(default=None, max_length=255)
     feed_owner_name: str | None = Field(default=None, max_length=255)
+    feed_owner_contact: str | None = Field(default=None, max_length=255)
     feed_category: FeedCategoryIn | None = None
     feed_explicit: bool | None = None
     feed_copyright: str | None = Field(default=None, max_length=255)
@@ -80,7 +83,10 @@ class ColumnPatch(BaseModel):
                 values["feed_subcategory"] = value.subcategory
             elif key == "default_distribution_channels":
                 values[key] = list(value or [])
-            elif key != "feed_owner_contact":
+            elif key == "feed_owner_contact":
+                contact = value.strip() if isinstance(value, str) else ""
+                values[key] = contact or None
+            else:
                 values[key] = value
         return values
 

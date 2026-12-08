@@ -13,7 +13,7 @@ from ..models import PodcastColumnAuditLog
 
 def _redact(field: str, value: Any) -> Any:
     if field == "feed_owner_contact":
-        return "***configured***" if value else ""
+        return "已设置" if value else "已清空"
     if isinstance(value, uuid.UUID):
         return str(value)
     if isinstance(value, (list, tuple)):

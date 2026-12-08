@@ -8,6 +8,7 @@ node_modules/
 dist/
 coverage/
 *.log
+!docs/checks/*.log
 .env
 .env.*
 !.env.example

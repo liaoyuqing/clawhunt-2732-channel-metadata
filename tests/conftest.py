@@ -60,7 +60,7 @@ def build_settings(tmp_path: Path, *, owner_contact: str | None = "owner@example
     )
 
 
-def seed_columns(session) -> None:
+def seed_columns(session, contact: str | None = None) -> None:
     session.add_all(
         [
             PodcastColumn(
@@ -79,6 +79,7 @@ def seed_columns(session) -> None:
                 feed_explicit=False,
                 feed_copyright="示例内容，仅用于演示",
                 default_distribution_channels=["apple_podcasts"],
+                feed_owner_contact=contact,
                 created_by="seed",
             ),
             PodcastColumn(
@@ -92,6 +93,7 @@ def seed_columns(session) -> None:
                 feed_category="Business",
                 feed_subcategory="Investing",
                 default_distribution_channels=["apple_podcasts", "spotify"],
+                feed_owner_contact=contact,
                 created_by="seed",
             ),
             PodcastColumn(
@@ -123,7 +125,7 @@ def app(settings: Settings):
     Base.metadata.create_all(application.state.engine)
     factory = make_session_factory(application.state.engine)
     with factory() as session:
-        seed_columns(session)
+        seed_columns(session, settings.feed_owner_contact or None)
     yield application
     Base.metadata.drop_all(application.state.engine)
     application.state.engine.dispose()

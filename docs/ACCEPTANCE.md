@@ -30,8 +30,8 @@
 实测：
 
 ```text
-$ python -m pytest -q tests/test_columns_api.py tests/test_auth.py
-35 passed
+$ python -m pytest -q
+38 passed in 7.16s
 ```
 
 ## 2. 1000×1000 或非正方形封面：前端提示且不发请求
@@ -84,13 +84,19 @@ Test Files  3 passed (3)
 - `tests/test_columns_api.py::test_audit_unknown_column_returns_404`。
 - 前端 `settingsPage.test.tsx::patches only whitelisted fields and surfaces the audit receipt`：保存后显示审计编号并刷新「最近修改记录」。
 
-## 5. 联系方式只显示配置状态
+## 5. 联系方式：DB 有列、PATCH 可写、响应只回配置状态
 
-`feed_owner_contact` 不落栏目行、不在 PATCH 白名单：接口只返回 `feed_owner_contact_configured` 布尔值；
-页面显示「已配置 / 未配置」，渲染订阅源时才从 `PODCAST_FEED_OWNER_CONTACT` / `PODCAST_FEED_OWNER_EMAIL` 读取。
+`feed_owner_contact` 在 `podcast_columns` 上有独立列（`models.py`、迁移 0002），并在 PATCH 白名单内：
+写入长度 ≤255，传 `null` 或空串表示清空，未提供时保留原值。环境变量
+`PODCAST_FEED_OWNER_CONTACT` / `PODCAST_FEED_OWNER_EMAIL` 只作为建行（`app/seed.py`）与迁移回填的默认值。
 
-用例：`tests/test_columns_api.py::test_owner_contact_is_masked_and_never_returned`、
-`test_patch_rejects_owner_contact`（尝试写入该字段返回 422）。
+响应仍然只返回 `feed_owner_contact_configured` 布尔值，不包含明文；审计对写入值脱敏为「已设置 /
+已清空」；页面显示「已配置 / 未配置」；渲染订阅源时优先用栏目值，未设置再回退环境变量。
+
+用例：`tests/test_columns_api.py::test_patch_writes_owner_contact_without_echoing_it`（200、库内值正确、
+响应无明文、configured=true、后续 PATCH 不丢值）、`test_patch_clears_owner_contact`（configured=false）、
+`test_owner_contact_audit_is_masked`（审计无明文）、`test_patch_rejects_overlong_owner_contact`（256 字符 422）、
+`test_owner_contact_is_masked_and_never_returned`（列表不泄露）。
 
 ## 6. 字段约束
 
@@ -98,6 +104,7 @@ Test Files  3 passed (3)
 - Apple 分类表主 + 子类：`app/apple_categories.py`，默认 `Business / Entrepreneurship`；非法主类或子类 422。用例 `test_patch_rejects_unknown_apple_category`、`test_categories_endpoint_returns_apple_table`。
 - 默认分发渠道：`apple_podcasts` / `spotify` / `xiaoyuzhou` / `rss_self_hosted`，非法值 422。用例 `test_patch_rejects_unknown_distribution_channel`。
 - PATCH 未知字段 / 空 body：422。用例 `test_patch_rejects_empty_body`。
+- `feed_owner_contact` 最多 255 字符，可写入与清空；响应只回 configured，审计脱敏。用例见第 5 节。
 
 ## 7. 数据库迁移（PostgreSQL 16 实测）
 
@@ -126,10 +133,10 @@ podcast_columns
 
 | 套件 | 命令 | 结果 |
 | --- | --- | --- |
-| pytest / SQLite | `python -m pytest -q` | 35 passed（7.06s） |
-| pytest / PostgreSQL 16 | `$env:TEST_DATABASE_URL=...; python -m pytest -q` | 35 passed（148.65s） |
+| pytest / SQLite | `python -m pytest -q` | 38 passed（7.16s） |
+| pytest / PostgreSQL 16 | `$env:TEST_DATABASE_URL=...; python -m pytest -q` | 38 passed（68.32s） |
 | vitest | `cd web; npx vitest run` | 13 passed（3 个文件） |
-| 前端构建 | `cd web; npm run build` | `tsc --noEmit` 通过，vite 产物 421.85 kB / gzip 132.71 kB |
+| 前端构建 | `cd web; npm run build` | `tsc --noEmit` 通过，vite 产物 421.88 kB / gzip 132.73 kB |
 
 日志：`docs/checks/pytest-sqlite.log`、`docs/checks/pytest-postgres16.log`、`docs/checks/pg-schema.txt`。
 

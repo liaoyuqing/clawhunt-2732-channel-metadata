@@ -78,7 +78,7 @@ def serialize_column(
         feed_description=column.feed_description,
         feed_author=column.feed_author,
         feed_owner_name=column.feed_owner_name,
-        feed_owner_contact_configured=settings.owner_contact_configured,
+        feed_owner_contact_configured=bool(column.feed_owner_contact),
         feed_category=FeedCategoryOut(
             primary=column.feed_category or DEFAULT_CATEGORY,
             subcategory=column.feed_subcategory,

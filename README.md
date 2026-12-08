@@ -70,15 +70,16 @@ python -m uvicorn app.main:app --host 0.0.0.0 --port 8080
 | `DATABASE_URL` | 否 | SQLAlchemy URL，默认 SQLite 文件 |
 | `PODCAST_FEED_PUBLIC_BASE_URL` | 否 | 订阅链接前缀，默认 `https://feeds.example.com` |
 | `PODCAST_FEED_OWNER_NAME` | 否 | Feed 所有者默认名称 |
-| `PODCAST_FEED_OWNER_CONTACT` | 否 | `itunes:owner` 联系方式，只注入、不出接口 |
-| `PODCAST_FEED_OWNER_EMAIL` | 否 | 同上，优先作为 `itunes:owner/itunes:email` |
+| `PODCAST_FEED_OWNER_CONTACT` | 否 | `itunes:owner` 联系方式默认值；建行与迁移回填时写入栏目，接口不回明文 |
+| `PODCAST_FEED_OWNER_EMAIL` | 否 | 同上，渲染时作为 `itunes:owner/itunes:email` 的回退值 |
 | `PODCAST_MEDIA_ROOT` | 否 | 封面上传落盘目录，默认 `./var/media` |
 | `PODCAST_MEDIA_URL_PREFIX` | 否 | 封面对外 URL 前缀，默认 `/media` |
 | `FEED_REBUILD_MODE` | 否 | 重建任务模式，默认 `queued` |
 | `PODCAST_COVER_MAX_BYTES` | 否 | 封面单文件上限，默认 10 MiB |
 
-`feed_owner_contact` 不落栏目行、不接受 PATCH 写入：接口只回 `feed_owner_contact_configured`
-布尔值，页面显示「已配置 / 未配置」，渲染订阅源时再取环境变量。
+`feed_owner_contact` 在 `podcast_columns` 上有对应列，PATCH 可写（≤255 字符，传 `null` 或空串表示清空）。
+响应只回 `feed_owner_contact_configured` 布尔值，不回明文，页面显示「已配置 / 未配置」；
+审计记录写入「已设置 / 已清空」而不落明文。环境变量只在建行与迁移回填时作为默认值。
 
 ## 身份与权限
 
@@ -128,6 +129,7 @@ PATCH /api/admin/podcast/columns/founder-voice
 - `feed_description` 超过 4000 字符返回 422。
 - `feed_category.primary` 必须是 Apple 分类表主类，`subcategory` 必须属于该主类（或为空）。
 - `default_distribution_channels` 只能取 `apple_podcasts` / `spotify` / `xiaoyuzhou` / `rss_self_hosted`。
+- `feed_owner_contact` 最多 255 字符；写入后响应仍只回 `feed_owner_contact_configured`，不包含明文。
 
 成功响应为更新后的栏目，并附带 `audit_id` 与 `feed_rebuild_job_id`。一次保存同一事务内完成：
 1. 更新栏目行；2. 写入 `podcast_column_audit_logs`（`changed_fields` 记录字段级 from/to）；
@@ -185,7 +187,7 @@ cd E:\AI接单\Clawhunt\delivery\work\2732\repo
 python -m pytest -q
 ```
 
-结果：`35 passed`。覆盖 PATCH 白名单与 4000 限制、跨租户隔离、分类校验、审计字段与 diff、
+结果：`38 passed`。覆盖 PATCH 白名单与 4000 限制、联系方式写入/脱敏、跨租户隔离、分类校验、审计字段与 diff、
 重建任务投递、Feed 渲染、封面尺寸拦截、四种角色的鉴权矩阵。
 
 ### pytest（PostgreSQL 16）
@@ -195,7 +197,7 @@ $env:TEST_DATABASE_URL = "postgresql+psycopg://podcast_app:***@db.example.intern
 python -m pytest -q
 ```
 
-结果：`35 passed`。同一套用例在 PG16 上验证 `UUID` / `JSONB` / `TIMESTAMPTZ` 与唯一索引行为。
+结果：`38 passed`。同一套用例在 PG16 上验证 `UUID` / `JSONB` / `TIMESTAMPTZ` 与唯一索引行为。
 
 ### 迁移
 
@@ -221,12 +223,12 @@ PATCH 失败时展示错误且不出现审计编号。
 
 | 验收项 | 实现 | 证据 |
 | --- | --- | --- |
-| 非 `podcast_admin` PATCH 返回 403 | `app/auth.py` + `app/routers/admin_columns.py` | `tests/test_auth.py::test_editor_cannot_patch` 等 |
+| 非 `podcast_admin` PATCH 返回 403 | `app/auth.py` + `app/routers/admin_columns.py` | `tests/test_columns_api.py::test_patch_requires_podcast_admin`、`tests/test_auth.py` |
 | 1000×1000 / 非正方形封面被拦截，不发请求 | `web/src/utils/coverValidation.ts` + `CoverUploader` | `web/src/__tests__/coverValidation.test.ts`、`coverUploader.test.tsx` |
-| 改 `feed_title` 后订阅源 `<channel><title>` 更新 | `app/services/feed.py` | `tests/test_feed.py::test_feed_title_change_is_reflected` |
+| 改 `feed_title` 后订阅源 `<channel><title>` 更新 | `app/services/feed.py` | `tests/test_feed.py::test_feed_channel_title_follows_patch` |
 | 写审计日志 | `app/services/audit.py` | `tests/test_columns_api.py` 审计断言 |
 | 触发 Feed 重建 | `app/services/rebuild.py` | PATCH 响应 `feed_rebuild_job_id` + 任务行断言 |
-| 联系方式只显示配置状态 | 环境变量读取 + schema 拒绝写入 | `tests/test_columns_api.py::test_owner_contact_is_not_writable` |
+| 联系方式 PATCH 可写、响应只回配置状态 | schema 白名单 + 序列化只输出 configured + 审计脱敏 | `tests/test_columns_api.py::test_patch_writes_owner_contact_without_echoing_it`、`test_patch_clears_owner_contact`、`test_owner_contact_audit_is_masked` |
 
 逐条实测记录见 `docs/ACCEPTANCE.md`。
 

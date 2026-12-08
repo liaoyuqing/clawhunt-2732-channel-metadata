@@ -41,7 +41,8 @@ def build_feed_xml(column: PodcastColumn, settings: Settings, now: datetime | No
     description = column.feed_description or column.summary or ""
     author = column.feed_author or settings.feed_owner_name or column.name
     owner_name = column.feed_owner_name or settings.feed_owner_name or column.name
-    owner_email = settings.owner_email
+    contact = column.feed_owner_contact or settings.feed_owner_contact
+    owner_email = contact if contact and "@" in contact else settings.owner_email
     category = column.feed_category or DEFAULT_CATEGORY
     subcategory = column.feed_subcategory
     self_url = feed_url_for(column, settings)
